@@ -10,6 +10,7 @@ from telethon.errors import FloodWaitError, SessionPasswordNeededError, UserAlre
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest, StartBotRequest
+from telethon.tl.types import InputMediaContact, KeyboardButtonRequestPhone
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9025073578:AAF0ejqlObymBLAW_NSuD6_Ag1RSqMH5ZRQ").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "7110803688"))
@@ -86,16 +87,45 @@ async def _join_channel(client: TelegramClient, target: str):
 async def _start_bot(client: TelegramClient, target: str, start_param: str = ""):
     username = target.replace("https://t.me/", "").replace("http://t.me/", "").lstrip("@")
     entity = await client.get_entity(username)
-    await client(StartBotRequest(bot=entity, peer=entity, start_param=start_param))
-    return f"شغّل البوت @{entity.username or username}"
+    param = (start_param or "").strip()
 
-async def _execute_all(mode: str, target: str, start_param: str = ""):
+    if param:
+        await client(StartBotRequest(bot=entity, peer=entity, start_param=param))
+        status = f"شغّل البوت @{entity.username or username} (ref: {param})"
+    else:
+        await client.send_message(entity, "/start")
+        status = f"شغّل البوت @{entity.username or username}"
+
+    # انتظار رد البوت وفحص إذا طلب مشاركة رقم الهاتف
+    await asyncio.sleep(3)
+    messages = await client.get_messages(entity, limit=3)
+    for msg in messages:
+        if not msg.buttons:
+            continue
+        for row in msg.buttons:
+            for btn in row:
+                if isinstance(getattr(btn, "button", None), KeyboardButtonRequestPhone):
+                    me = await client.get_me()
+                    if me and me.phone:
+                        contact = InputMediaContact(
+                            phone_number=me.phone,
+                            first_name=me.first_name or "User",
+                            last_name=me.last_name or "",
+                            vcard="",
+                        )
+                        await client.send_file(entity, contact)
+                        return f"{status} + 📱 تم مشاركة الرقم"
+                    return f"{status} (لم يتم العثور على رقم الهاتف)"
+    return status
+
+async def _execute_all(mode: str, target: str, start_param: str = "", on_progress=None):
     accounts = load_accounts()
-    if not accounts:
+    total = len(accounts)
+    if total == 0:
         return ["ما في حسابات مربوطة بعد."]
 
     logs = []
-    for acc in accounts:
+    for idx, acc in enumerate(accounts, start=1):
         client = TelegramClient(
             StringSession(acc["session"]),
             int(acc["api_id"]),
@@ -107,16 +137,52 @@ async def _execute_all(mode: str, target: str, start_param: str = ""):
                 res = await _join_channel(client, target)
             else:
                 res = await _start_bot(client, target, start_param=start_param)
-            logs.append(f"✅ [{acc['name']}] {res}")
+            line = f"✅ [{acc['name']}] {res}"
         except FloodWaitError as e:
-            logs.append(f"⏳ [{acc['name']}] FloodWait {e.seconds}s")
+            line = f"⏳ [{acc['name']}] FloodWait {e.seconds}s"
         except Exception as e:
-            logs.append(f"❌ [{acc['name']}] {e}")
+            line = f"❌ [{acc['name']}] {e}"
         finally:
             await client.disconnect()
 
-        await asyncio.sleep(random.uniform(6, 14))
+        logs.append(line)
+        if on_progress:
+            on_progress(idx, total, line)
+
+        if idx < total:
+            await asyncio.sleep(random.uniform(6, 14))
     return logs
+
+def _run_with_counter(chat_id: int, mode: str, target: str, start_param: str = "", reply_markup=None):
+    accounts = load_accounts()
+    total = len(accounts)
+    if total == 0:
+        bot.send_message(chat_id, "ما في حسابات مربوطة بعد.", reply_markup=reply_markup)
+        return
+
+    action_label = "الانضمام" if mode == "channel" else "تشغيل البوت"
+    status_msg = bot.send_message(chat_id, f"⏳ جاري {action_label}... 0/{total}")
+    last_edit_done = 0
+
+    def on_progress(done, count, last_line):
+        nonlocal last_edit_done
+        if done == count or (done - last_edit_done) >= 2:
+            last_edit_done = done
+            try:
+                bot.edit_message_text(
+                    f"⏳ جاري {action_label}... {done}/{count}\n{last_line}",
+                    chat_id=chat_id,
+                    message_id=status_msg.message_id,
+                )
+            except Exception:
+                pass
+
+    logs = run_async(_execute_all(mode, target, start_param=start_param, on_progress=on_progress))
+    final_text = f"✅ اكتمل ({total}/{total}):\n" + "\n".join(logs)
+    try:
+        bot.edit_message_text(final_text[:4000], chat_id=chat_id, message_id=status_msg.message_id)
+    except Exception:
+        bot.send_message(chat_id, final_text[:4000], reply_markup=reply_markup)
 
 @bot.message_handler(commands=["start", "cancel"])
 def cmd_start_cancel(message):
@@ -188,9 +254,7 @@ def cmd_join(message):
     if len(parts) < 2:
         bot.reply_to(message, "الصيغة: /join @channel")
         return
-    bot.reply_to(message, "⏳ جاري الاشتراك...")
-    logs = run_async(_execute_all("channel", parts[1].strip()))
-    bot.reply_to(message, "\n".join(logs)[:4000])
+    _run_with_counter(message.chat.id, "channel", parts[1].strip())
 
 @bot.message_handler(commands=["startbot"])
 def cmd_startbot(message):
@@ -202,9 +266,7 @@ def cmd_startbot(message):
         return
     target = parts[1].strip()
     ref = parts[2].strip() if len(parts) > 2 else ""
-    bot.reply_to(message, "⏳ جاري تشغيل البوت...")
-    logs = run_async(_execute_all("bot", target, start_param=ref))
-    bot.reply_to(message, "\n".join(logs)[:4000])
+    _run_with_counter(message.chat.id, "bot", target, start_param=ref)
 
 @bot.message_handler(func=lambda m: is_admin(m) and m.from_user.id in ADD_STATES)
 def handle_wizard(message):
@@ -215,9 +277,7 @@ def handle_wizard(message):
 
     if step == "join_target":
         ADD_STATES.pop(uid, None)
-        bot.reply_to(message, "⏳ جاري الاشتراك...")
-        logs = run_async(_execute_all("channel", text))
-        bot.reply_to(message, "\n".join(logs)[:4000], reply_markup=main_menu())
+        _run_with_counter(message.chat.id, "channel", text, reply_markup=main_menu())
         return
 
     if step == "bot_target":
@@ -225,9 +285,7 @@ def handle_wizard(message):
         parts = text.split()
         target = parts[0]
         ref = parts[1] if len(parts) > 1 else ""
-        bot.reply_to(message, "⏳ جاري تشغيل البوت...")
-        logs = run_async(_execute_all("bot", target, start_param=ref))
-        bot.reply_to(message, "\n".join(logs)[:4000], reply_markup=main_menu())
+        _run_with_counter(message.chat.id, "bot", target, start_param=ref, reply_markup=main_menu())
         return
 
     if step == "name":
