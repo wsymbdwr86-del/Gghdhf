@@ -1,32 +1,25 @@
-import asyncio
 import os
-from telethon import TelegramClient, events
+import telebot
 
-BOT_TOKEN = os.getenv("9025073578:AAF0ejqlObymBLAW_NSuD6_Ag1RSqMH5ZRQ", "").strip()
-API_ID = int(os.getenv("BOT_API_ID", "0"))
-API_HASH = os.getenv("BOT_API_HASH", "").strip()
-ADMIN_ID = int(os.getenv("7110803688", "0"))
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9025073578:AAF0ejqlObymBLAW_NSuD6_Ag1RSqMH5ZRQ").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "7110803688"))
 
-bot = TelegramClient("controller_bot", API_ID, API_HASH)
+bot = telebot.TeleBot(BOT_TOKEN)
 
-@bot.on(events.NewMessage(pattern=r"^/start$"))
-async def start_cmd(event):
-    if event.sender_id != ADMIN_ID:
+def is_admin(message):
+    return message.from_user and message.from_user.id == ADMIN_ID
+
+@bot.message_handler(commands=["start"])
+def cmd_start(message):
+    if not is_admin(message):
         return
-    await event.reply("✅ البوت شغّال وجاهز! جاهزين للخطوة الجاية (ربط الحسابات).")
+    bot.reply_to(message, "✅ البوت شغّال وجاهز! جاهزين للخطوة الجاية.")
 
-@bot.on(events.NewMessage(pattern=r"^/ping$"))
-async def ping_cmd(event):
-    if event.sender_id != ADMIN_ID:
+@bot.message_handler(commands=["ping"])
+def cmd_ping(message):
+    if not is_admin(message):
         return
-    await event.reply("pong")
+    bot.reply_to(message, "pong")
 
-async def main():
-    if not BOT_TOKEN or not API_ID or not API_HASH or not ADMIN_ID:
-        raise RuntimeError("تأكد من ضبط BOT_TOKEN و BOT_API_ID و BOT_API_HASH و ADMIN_ID في متغيرات البيئة.")
-    await bot.start(bot_token=BOT_TOKEN)
-    print("Controller bot is running...")
-    await bot.run_until_disconnected()
-
-if __name__ == "__main__":
-    asyncio.run(main())
+print("Controller bot is running...")
+bot.infinity_polling(skip_pending=True)
