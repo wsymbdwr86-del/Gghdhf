@@ -10,7 +10,7 @@ from telethon.errors import FloodWaitError, SessionPasswordNeededError, UserAlre
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest, StartBotRequest
-from telethon.tl.types import InputMediaContact, KeyboardButtonRequestPhone
+from telethon.tl.types import InputMediaContact
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9025073578:AAF0ejqlObymBLAW_NSuD6_Ag1RSqMH5ZRQ").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "7110803688"))
@@ -96,7 +96,6 @@ async def _start_bot(client: TelegramClient, target: str, start_param: str = "")
         await client.send_message(entity, "/start")
         status = f"شغّل البوت @{entity.username or username}"
 
-    # انتظار رد البوت وفحص إذا طلب مشاركة رقم الهاتف
     await asyncio.sleep(3)
     messages = await client.get_messages(entity, limit=3)
     for msg in messages:
@@ -104,7 +103,8 @@ async def _start_bot(client: TelegramClient, target: str, start_param: str = "")
             continue
         for row in msg.buttons:
             for btn in row:
-                if isinstance(getattr(btn, "button", None), KeyboardButtonRequestPhone):
+                raw_btn = getattr(btn, "button", None)
+                if raw_btn is not None and type(raw_btn).__name__ == "KeyboardButtonRequestPhone":
                     me = await client.get_me()
                     if me and me.phone:
                         contact = InputMediaContact(
