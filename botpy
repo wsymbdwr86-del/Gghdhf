@@ -1,32 +1,446 @@
 import asyncio
+import hashlib
+import hmac
 import json
 import os
 import random
 import re
+import string
+import subprocess
+import tempfile
 import threading
+import time
+from urllib.parse import parse_qsl
+from flask import Flask, jsonify, render_template, request
 import telebot
 from telebot import types
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError, SessionPasswordNeededError, UserAlreadyParticipantError
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import JoinChannelRequest
-from telethon.tl.functions.messages import ImportChatInviteRequest, StartBotRequest
+from telethon.tl.functions.messages import (
+    ImportChatInviteRequest,
+    RequestWebViewRequest,
+    SendMediaRequest,
+    StartBotRequest,
+)
 from telethon.tl.types import InputMediaContact
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9025073578:AAF0ejqlObymBLAW_NSuD6_Ag1RSqMH5ZRQ").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8797408738:AAFv1bHde80G5gNBvcp2O-dtdPZdgp-H228").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "7110803688"))
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://6yapf1jq7v.apps.bot-hosting.cloud").strip()
 ACCOUNTS_FILE = "accounts.json"
+UI_CONFIG_FILE = "ui_config.json"
+
+DEFAULT_UI_CONFIG = {
+    "per_row": 2,
+    "color": "blue",
+    "icons": {
+        "add_account": "➕",
+        "list_accounts": "📋",
+        "join_channel": "📢",
+        "start_bot": "🤖",
+        "ui_settings": "🎨",
+        "cancel": "❌",
+        "webapp": "🌐",
+    },
+}
+
+COLOR_LABELS = {
+    "blue": "🔵 أزرق",
+    "black": "⚫ أسود",
+    "green": "🟢 أخضر",
+    "red": "🔴 أحمر",
+}
 
 VERIFY_KEYWORDS = [
     "تحقق", "اشتركت", "انضمامي", "موافق", "اوافق", "متابعه", "أتابع",
     "اتابع", "تمالاشتراك", "تأكيد", "تاكيد", "استمرار", "دخول", "check",
-    "verify", "confirm", "agree"
+    "verify", "confirm", "agree", "العودة", "العوده", "رجوع", "back", "return"
+]
+
+RETURN_BTN_KEYWORDS = [
+    "العودة إلى البوت", "العوده الي البوت", "العودة للبوت", "رجوع للبوت",
+    "العودة", "العوده", "رجوع", "back to bot", "return"
+]
+
+BOT_PROMPT_KEYWORDS = [
+    "توجه الى البوت", "توجه إلى البوت", "فتح البوت", "اذهب للبوت",
+    "استخدام البوت", "start bot", "open bot"
 ]
 
 MENU_PROMPT_PHRASES = [
     "اخترالخدمهالمطلوبه", "اخترمنالقائمه", "القائمهالرئيسيه", "قائمهالخياراتالرئيسيه",
     "الرصيدالحالي", "ايديحسابك", "اهلابكفيبوت", "مرحبابكفي", "اخترالقسم"
 ]
+
+REGISTER_BTN_KEYWORDS = [
+    "انشاء حساب", "إنشاء حساب", "تسجيل حساب", "حساب جديد", "تسجيل",
+    "register", "sign up", "signup", "create account"
+]
+
+USERNAME_PROMPT_KEYWORDS = [
+    "اسم المستخدم", "يوزر", "username", "user name", "اكتب الاسم", "أدخل الاسم"
+]
+
+PASSWORD_PROMPT_KEYWORDS = [
+    "كلمة المرور", "كلمة السر", "باسوورد", "password", "pass"
+]
+
+WEBAPP_KEYWORDS = [
+    "تحقق", "تطبيق", "ويب", "webapp", "web app", "mini app", "فتح", "verify", "open"
+]
+
+def _generate_random_credentials():
+    prefix = random.choice(["user", "acc", "pro", "vip", "play"])
+    suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=6))
+    username = f"{prefix}_{suffix}"
+    password = (
+        random.choice(string.ascii_uppercase)
+        + "".join(random.choices(string.ascii_letters + string.digits, k=9))
+        + random.choice("!@#$%")
+    )
+    return username, password
+
+def _eval_safe_math(expr: str):
+    cleaned = (expr or "").replace("×", "*").replace("÷", "/").replace("−", "-")
+    cleaned = re.sub(r"=\s*\??\s*$", "", cleaned).strip()
+    if not re.fullmatch(r"[0-9+\-*/().\s]+", cleaned):
+        return None
+    if not re.search(r"[+\-*/]", cleaned):
+        return None
+    try:
+        val = eval(cleaned, {"__builtins__": {}}, {})
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None
+        if abs(val - round(val)) < 1e-9:
+            return str(int(round(val)))
+        return f"{val:.4f}".rstrip("0").rstrip(".")
+    except Exception:
+        return None
+
+def _solve_math_from_text(text: str):
+    if not text:
+        return None
+    candidates = re.findall(r"[0-9+\-*/×÷−().\s]{3,}(?:=\s*\??)?", text)
+    for cand in candidates:
+        res = _eval_safe_math(cand)
+        if res is not None:
+            return res
+    return None
+
+def _extract_text_captcha_code(text: str):
+    if not text:
+        return None
+    low = text.lower()
+    if not any(k in low for k in ("تحقق أمني", "تحقق امني", "أدخل الحروف", "ادخل الحروف", "captcha", "code")):
+        return None
+
+    for m in re.finditer(r"\[([A-Za-z0-9]{2,12})\]", text):
+        token = m.group(1).strip()
+        if token.lower() not in ("abc", "code", "bot"):
+            return token
+
+    m_after = re.search(r"(?:الظاهرة|التالية|code|كود)[:\s]*([A-Za-z0-9]{3,10})\b", text, re.IGNORECASE)
+    if m_after:
+        token = m_after.group(1).strip()
+        if token.lower() not in ("abc", "code", "bot"):
+            return token
+    return None
+
+async def _solve_text_code_captcha(client: TelegramClient, entity):
+    msgs = await client.get_messages(entity, limit=4)
+    for msg in msgs:
+        txt = getattr(msg, "message", "") or ""
+        code = _extract_text_captcha_code(txt)
+        if code:
+            await client.send_message(entity, code)
+            await asyncio.sleep(2.2)
+            return f"كود_تحقق:{code}"
+    return None
+
+def _ocr_image_bytes(img_bytes: bytes) -> str:
+    if not img_bytes:
+        return ""
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
+            tf.write(img_bytes)
+            tmp_path = tf.name
+        proc = subprocess.run(
+            ["tesseract", tmp_path, "stdout", "--psm", "6"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode == 0:
+            return (proc.stdout or "").strip()
+    except Exception:
+        pass
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+    return ""
+
+async def _solve_inline_math_captcha(client: TelegramClient, entity):
+    msgs = await client.get_messages(entity, limit=4)
+    for msg in msgs:
+        if not getattr(msg, "photo", None) or not msg.buttons:
+            continue
+
+        numeric_buttons = []
+        refresh_pos = None
+        for r_i, row in enumerate(msg.buttons):
+            for c_i, btn in enumerate(row):
+                b_txt = (getattr(btn, "text", None) or "").strip()
+                if re.fullmatch(r"-?\d+(?:\.\d+)?", b_txt):
+                    numeric_buttons.append((r_i, c_i, b_txt))
+                elif any(k in b_txt for k in ("تحديث", "refresh", "reload")):
+                    refresh_pos = (r_i, c_i)
+
+        if not numeric_buttons:
+            continue
+
+        try:
+            img_bytes = await asyncio.wait_for(client.download_media(msg, bytes), timeout=15)
+        except Exception:
+            img_bytes = b""
+
+        ocr_txt = _ocr_image_bytes(img_bytes) if img_bytes else ""
+        solved = _solve_math_from_text(ocr_txt)
+
+        if solved is not None:
+            for r_i, c_i, b_txt in numeric_buttons:
+                if b_txt == str(solved):
+                    try:
+                        await msg.click(r_i, c_i)
+                        await asyncio.sleep(2)
+                        return f"كابتشا_أزرار:{b_txt}"
+                    except Exception:
+                        break
+
+        r_i, c_i, b_txt = random.choice(numeric_buttons)
+        try:
+            await msg.click(r_i, c_i)
+            await asyncio.sleep(2)
+            return f"كابتشا_عشوائي:{b_txt}"
+        except Exception:
+            if refresh_pos:
+                try:
+                    await msg.click(*refresh_pos)
+                    await asyncio.sleep(2)
+                    return "كابتشا_تحديث"
+                except Exception:
+                    pass
+    return None
+
+async def _handle_math_or_image_challenge(client: TelegramClient, entity):
+    txt_code_res = await _solve_text_code_captcha(client, entity)
+    if txt_code_res:
+        return txt_code_res
+
+    btn_res = await _solve_inline_math_captcha(client, entity)
+    if btn_res:
+        return btn_res
+
+    msgs = await client.get_messages(entity, limit=4)
+    for msg in msgs:
+        txt = getattr(msg, "message", "") or ""
+        ans = _solve_math_from_text(txt)
+        if ans is not None:
+            await client.send_message(entity, ans)
+            await asyncio.sleep(2)
+            return f"معادلة:{ans}"
+
+        if getattr(msg, "photo", None) and not msg.buttons:
+            try:
+                img_bytes = await asyncio.wait_for(client.download_media(msg, bytes), timeout=15)
+            except Exception:
+                img_bytes = b""
+            ocr_txt = _ocr_image_bytes(img_bytes) if img_bytes else ""
+            if ocr_txt:
+                ans_img = _solve_math_from_text(ocr_txt)
+                payload = ans_img if ans_img is not None else ocr_txt.splitlines()[0].strip()
+                if payload:
+                    await client.send_message(entity, payload)
+                    await asyncio.sleep(2)
+                    return f"صورة:{payload}"
+    return None
+
+async def _handle_webapp_verification(client: TelegramClient, entity):
+    msgs = await client.get_messages(entity, limit=6)
+    for msg in msgs:
+        joined_msg = (getattr(msg, "message", "") or "").lower()
+        has_verify_prompt = any(k in joined_msg for k in ("تحقق", "ويب", "webapp", "web app", "تطبيق"))
+
+        if msg.buttons:
+            for r_i, row in enumerate(msg.buttons):
+                for c_i, btn in enumerate(row):
+                    raw_btn = getattr(btn, "button", None)
+                    btn_type = type(raw_btn).__name__ if raw_btn is not None else ""
+                    b_txt = (getattr(btn, "text", None) or "").strip()
+                    b_low = b_txt.lower()
+                    url = (getattr(btn, "url", None) or getattr(raw_btn, "url", None) or "").strip()
+
+                    is_webview_btn = btn_type in ("KeyboardButtonWebView", "KeyboardButtonSimpleWebView")
+                    has_valid_url = url.startswith(("https://", "http://"))
+
+                    if is_webview_btn and has_valid_url:
+                        try:
+                            webview = await asyncio.wait_for(
+                                client(RequestWebViewRequest(
+                                    peer=entity,
+                                    bot=entity,
+                                    platform="android",
+                                    url=url,
+                                )),
+                                timeout=20,
+                            )
+                            await asyncio.sleep(2)
+                            opened_url = getattr(webview, "url", url)
+                            return f"webapp_فتح:{opened_url[:40]}"
+                        except Exception:
+                            try:
+                                await msg.click(r_i, c_i)
+                                await asyncio.sleep(2)
+                                return f"webapp_click:{b_txt[:25]}"
+                            except Exception as e:
+                                return f"webapp_فشل:{e}"
+
+                    if has_verify_prompt and any(k in b_low for k in WEBAPP_KEYWORDS):
+                        try:
+                            await msg.click(r_i, c_i)
+                            await asyncio.sleep(2)
+                            return f"verify_click:{b_txt[:25]}"
+                        except Exception:
+                            pass
+    return None
+
+def _extract_mandatory_bots(messages, main_bot_username=""):
+    main_low = (main_bot_username or "").lstrip("@").lower()
+    bots = []
+    seen = set()
+
+    def _add(val, param=""):
+        raw = (val or "").strip()
+        if not raw:
+            return
+        m_url = re.search(r"(?:https?://)?t\.me/([A-Za-z0-9_]{4,})(?:\?([^\s]+))?", raw, re.IGNORECASE)
+        if m_url:
+            u = m_url.group(1)
+            q = m_url.group(2) or ""
+            if u.lower() not in (main_low, "joinchat", "share", "addstickers"):
+                p = param
+                if not p and q:
+                    mp = re.search(r"(?:start|startapp)=([^&\s]+)", q, re.IGNORECASE)
+                    if mp:
+                        p = mp.group(1).strip()
+                key = u.lower()
+                if key not in seen:
+                    seen.add(key)
+                    bots.append((u, p))
+            return
+        if raw.startswith("@"):
+            u = raw.lstrip("@")
+            if u.lower() != main_low and u.lower().endswith("bot"):
+                key = u.lower()
+                if key not in seen:
+                    seen.add(key)
+                    bots.append((u, param))
+
+    for msg in messages or []:
+        txt = getattr(msg, "message", "") or ""
+        for m in re.finditer(r"(?:https?://)?t\.me/[A-Za-z0-9_]{4,}(?:\?[^\s\)\]>]+)?", txt):
+            _add(m.group(0))
+        for m in re.finditer(r"@[A-Za-z0-9_]{3,}bot\b", txt, re.IGNORECASE):
+            _add(m.group(0))
+
+        rows_iter = getattr(msg, "buttons", None) or (
+            msg.reply_markup.rows if getattr(msg, "reply_markup", None) and hasattr(msg.reply_markup, "rows") else []
+        )
+        for row in rows_iter:
+            b_list = getattr(row, "buttons", []) if hasattr(row, "buttons") else row
+            for btn in b_list:
+                raw_btn = getattr(btn, "button", btn)
+                url = getattr(btn, "url", None) or getattr(raw_btn, "url", None)
+                b_txt = (getattr(btn, "text", None) or "").strip().lower()
+                if url and ("t.me/" in url.lower()) and ("+" not in url) and ("joinchat" not in url.lower()):
+                    if any(k in b_txt for k in BOT_PROMPT_KEYWORDS) or url.lower().endswith("bot") or "?start=" in url.lower():
+                        _add(url)
+    return bots
+
+async def _handle_mandatory_bots_and_return(client: TelegramClient, entity, main_bot_username: str):
+    msgs = await client.get_messages(entity, limit=6)
+    if not msgs:
+        return 0, False
+
+    combined_txt = " ".join((getattr(m, "message", "") or "") for m in msgs).lower()
+    has_bot_prompt = any(k in combined_txt for k in BOT_PROMPT_KEYWORDS)
+    bots = _extract_mandatory_bots(msgs, main_bot_username)
+
+    if not bots and not has_bot_prompt:
+        return 0, False
+
+    started_bots = 0
+    for b_user, b_param in bots:
+        try:
+            b_entity = await client.get_entity(b_user)
+            if not getattr(b_entity, "bot", False):
+                continue
+            if b_param:
+                await client(StartBotRequest(bot=b_entity, peer=b_entity, start_param=b_param))
+            else:
+                await client.send_message(b_entity, "/start")
+            started_bots += 1
+            await asyncio.sleep(2.0)
+
+            b_msgs = await client.get_messages(b_entity, limit=3)
+            for bm in b_msgs:
+                if not bm.buttons:
+                    continue
+                for r_i, row in enumerate(bm.buttons):
+                    for c_i, btn in enumerate(row):
+                        b_txt = (getattr(btn, "text", None) or "").strip().lower()
+                        if any(k in b_txt for k in RETURN_BTN_KEYWORDS):
+                            try:
+                                await bm.click(r_i, c_i)
+                                await asyncio.sleep(1.5)
+                            except Exception:
+                                pass
+        except FloodWaitError:
+            raise
+        except Exception:
+            continue
+
+    clicked_return = False
+    msgs_after = await client.get_messages(entity, limit=6)
+    for m in msgs_after:
+        if not m.buttons:
+            continue
+        for r_i, row in enumerate(m.buttons):
+            for c_i, btn in enumerate(row):
+                b_txt = (getattr(btn, "text", None) or "").strip().lower()
+                if any(k in b_txt for k in RETURN_BTN_KEYWORDS):
+                    try:
+                        await m.click(r_i, c_i)
+                        clicked_return = True
+                        await asyncio.sleep(2.0)
+                        break
+                    except Exception:
+                        pass
+            if clicked_return:
+                break
+        if clicked_return:
+            break
+
+    if started_bots > 0 and not clicked_return:
+        await client.send_message(entity, "/start")
+        await asyncio.sleep(2.0)
+
+    return started_bots, clicked_return
 
 def _clean_verify_text(text):
     if not text:
@@ -38,6 +452,30 @@ def _clean_verify_text(text):
     text = re.sub(r"ة", "ه", text)
     text = re.sub(r"[^\w\s]", "", text)
     return "".join(text.split()).lower()
+
+def _parse_bot_target(raw_target: str, start_param: str = ""):
+    text = (raw_target or "").strip()
+    param = (start_param or "").strip()
+
+    m_url = re.search(r"(?:https?://)?t\.me/([A-Za-z0-9_]+)(?:\?([^\s]+))?", text, re.IGNORECASE)
+    if m_url:
+        username = m_url.group(1)
+        query = m_url.group(2) or ""
+        if not param and query:
+            m_param = re.search(r"(?:start|startapp)=([^&\s]+)", query, re.IGNORECASE)
+            if m_param:
+                param = m_param.group(1).strip()
+        return username, param
+
+    if "?start=" in text:
+        username, extracted = text.split("?start=", 1)
+        username = username.lstrip("@").split("?")[0].split("/")[0].strip()
+        if not param:
+            param = extracted.split("&")[0].strip()
+        return username, param
+
+    username = text.lstrip("@").split("?")[0].split("/")[0].strip()
+    return username, param
 
 def _extract_mandatory_channels(messages, bot_username=""):
     bot_low = (bot_username or "").lstrip("@").lower()
@@ -152,7 +590,7 @@ async def handle_mandatory_channels_and_verify(client: TelegramClient, entity, b
                 break
 
         if new_joins > 0 and not clicked_verify:
-            await client.send_message(entity, start_cmd)
+            await client.send_message(entity, "/start")
             await asyncio.sleep(2.5)
         elif not new_joins and not clicked_verify:
             break
@@ -161,16 +599,48 @@ async def handle_mandatory_channels_and_verify(client: TelegramClient, entity, b
 
 bot = telebot.TeleBot(BOT_TOKEN)
 
+def setup_blue_menu_button():
+    commands = [
+        types.BotCommand("start", "القائمة الرئيسية"),
+        types.BotCommand("addaccount", "إضافة حساب"),
+        types.BotCommand("list", "عرض الحسابات"),
+        types.BotCommand("join", "اشتراك بقناة"),
+        types.BotCommand("startbot", "تشغيل بوت / إحالة"),
+        types.BotCommand("cancel", "إلغاء العملية"),
+    ]
+    try:
+        bot.set_my_commands(commands)
+        bot.set_chat_menu_button(menu_button=types.MenuButtonCommands(type="commands"))
+    except Exception:
+        pass
+
 LOOP = asyncio.new_event_loop()
 threading.Thread(target=LOOP.run_forever, daemon=True).start()
 
-def run_async(coro):
-    return asyncio.run_coroutine_threadsafe(coro, LOOP).result()
+def run_async(coro, timeout=None):
+    return asyncio.run_coroutine_threadsafe(coro, LOOP).result(timeout=timeout)
 
 ADD_STATES = {}
+PICKER_SESSIONS = {}
+PICKER_LOCK = threading.Lock()
+ACTIVE_CANCEL_EVENTS = {}
+CANCEL_LOCK = threading.Lock()
+WEB_STATUS_LOGS = {}
+
+def _request_cancel_chat(chat_id: int) -> bool:
+    stopped = False
+    with CANCEL_LOCK:
+        ev = ACTIVE_CANCEL_EVENTS.get(chat_id)
+        if ev is not None:
+            ev.set()
+            stopped = True
+    return stopped
+
+def is_admin_user(user_id):
+    return user_id == ADMIN_ID
 
 def is_admin(message):
-    return message.from_user and message.from_user.id == ADMIN_ID
+    return message.from_user and is_admin_user(message.from_user.id)
 
 def load_accounts():
     if not os.path.exists(ACCOUNTS_FILE):
@@ -185,11 +655,245 @@ def save_accounts(data):
     with open(ACCOUNTS_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
+def load_ui_config():
+    cfg = {
+        "per_row": DEFAULT_UI_CONFIG["per_row"],
+        "color": DEFAULT_UI_CONFIG["color"],
+        "icons": dict(DEFAULT_UI_CONFIG["icons"]),
+    }
+    if os.path.exists(UI_CONFIG_FILE):
+        try:
+            with open(UI_CONFIG_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw.get("per_row"), int) and raw["per_row"] in (1, 2, 3):
+                cfg["per_row"] = raw["per_row"]
+            if raw.get("color") in COLOR_LABELS:
+                cfg["color"] = raw["color"]
+            if isinstance(raw.get("icons"), dict):
+                cfg["icons"].update({k: str(v) for k, v in raw["icons"].items() if v})
+        except Exception:
+            pass
+    return cfg
+
+def save_ui_config(cfg):
+    with open(UI_CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+
 def main_menu():
-    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    kb.row("➕ إضافة حساب", "📋 الحسابات")
-    kb.row("📢 اشتراك بقناة", "🤖 تشغيل بوت")
+    cfg = load_ui_config()
+    icons = cfg["icons"]
+    per_row = max(1, min(3, int(cfg.get("per_row", 2))))
+
+    buttons = [
+        types.InlineKeyboardButton(f"{icons['add_account']} إضافة حساب", callback_data="menu:add_account"),
+        types.InlineKeyboardButton(f"{icons['list_accounts']} الحسابات", callback_data="menu:list_accounts"),
+        types.InlineKeyboardButton(f"{icons['join_channel']} اشتراك بقناة", callback_data="menu:join_channel"),
+        types.InlineKeyboardButton(f"{icons['start_bot']} تشغيل بوت", callback_data="menu:start_bot"),
+        types.InlineKeyboardButton(f"{icons['ui_settings']} تعديل الأزرار", callback_data="menu:ui_settings"),
+        types.InlineKeyboardButton(f"{icons['cancel']} إلغاء", callback_data="menu:cancel"),
+    ]
+
+    kb = types.InlineKeyboardMarkup()
+    for i in range(0, len(buttons), per_row):
+        kb.row(*buttons[i:i + per_row])
+
+    if WEBAPP_URL.startswith("https://"):
+        kb.row(
+            types.InlineKeyboardButton(
+                f"{icons.get('webapp', '🌐')} لوحة الويب",
+                web_app=types.WebAppInfo(url=WEBAPP_URL),
+            )
+        )
     return kb
+
+def _ui_settings_text(cfg: dict) -> str:
+    color_label = COLOR_LABELS.get(cfg.get("color", "blue"), "🔵 أزرق")
+    per_row = cfg.get("per_row", 2)
+    size_label = {1: "كبير (1 عمود)", 2: "متوسط (2 عمود)", 3: "مضغوط (3 أعمدة)"}.get(per_row, "متوسط")
+    icons = cfg.get("icons", {})
+    return (
+        f"🎨 **إعدادات الأزرار**\n"
+        f"• اللون/السمة: {color_label}\n"
+        f"• الحجم/التخطيط: {size_label}\n"
+        f"• الأيقونات: {icons.get('add_account','➕')} {icons.get('list_accounts','📋')} {icons.get('join_channel','📢')} {icons.get('start_bot','🤖')}"
+    )
+
+def _build_ui_settings_keyboard(cfg: dict):
+    per_row = cfg.get("per_row", 2)
+    color = cfg.get("color", "blue")
+    kb = types.InlineKeyboardMarkup()
+    kb.row(
+        types.InlineKeyboardButton(("✓ " if color == "blue" else "") + "🔵 أزرق", callback_data="ui:color:blue"),
+        types.InlineKeyboardButton(("✓ " if color == "black" else "") + "⚫ أسود", callback_data="ui:color:black"),
+    )
+    kb.row(
+        types.InlineKeyboardButton(("✓ " if color == "green" else "") + "🟢 أخضر", callback_data="ui:color:green"),
+        types.InlineKeyboardButton(("✓ " if color == "red" else "") + "🔴 أحمر", callback_data="ui:color:red"),
+    )
+    kb.row(
+        types.InlineKeyboardButton(("✓ " if per_row == 1 else "") + "كبير (1)", callback_data="ui:size:1"),
+        types.InlineKeyboardButton(("✓ " if per_row == 2 else "") + "متوسط (2)", callback_data="ui:size:2"),
+        types.InlineKeyboardButton(("✓ " if per_row == 3 else "") + "مضغوط (3)", callback_data="ui:size:3"),
+    )
+    kb.row(
+        types.InlineKeyboardButton("🔣 تغيير الأيقونات", callback_data="ui:icons"),
+        types.InlineKeyboardButton("♻️ افتراضي", callback_data="ui:reset"),
+    )
+    kb.row(
+        types.InlineKeyboardButton("🏠 رجوع للقائمة", callback_data="menu:home"),
+    )
+    return kb
+
+def _build_accounts_manage_keyboard(accounts: list):
+    kb = types.InlineKeyboardMarkup()
+    for idx, acc in enumerate(accounts):
+        name = acc.get("name", f"acc{idx+1}")
+        kb.row(
+            types.InlineKeyboardButton(f"👤 {name}", callback_data=f"acc:noop:{idx}"),
+            types.InlineKeyboardButton("✏️ تغيير الاسم", callback_data=f"acc:rename:{idx}"),
+            types.InlineKeyboardButton("🗑 حذف", callback_data=f"acc:del:{idx}"),
+        )
+    kb.row(
+        types.InlineKeyboardButton("➕ إضافة حساب", callback_data="menu:add_account"),
+        types.InlineKeyboardButton("🏠 الرئيسية", callback_data="menu:home"),
+    )
+    return kb
+
+def _picker_text(sess: dict, accounts: list) -> str:
+    label = "اشتراك بقناة" if sess["mode"] == "channel" else "تشغيل بوت"
+    ref_txt = f"\nكود الإحالة: `{sess['start_param']}`" if sess["start_param"] else ""
+    selected = sess["selected"]
+    custom_count = sess.get("custom_count")
+    if custom_count is not None:
+        pool_size = len(selected) if selected else len(accounts)
+        actual_count = min(custom_count, pool_size)
+        count_txt = f"عشوائي {actual_count} (مخصص: {custom_count})"
+    else:
+        count_txt = f"{len(selected)} من {len(accounts)} (اختيار يدوي)"
+
+    reg_txt = ""
+    if sess["mode"] == "bot":
+        reg_state = "مع إنشاء حساب (عشوائي)" if sess.get("register_account") else "بلا إنشاء حساب"
+        reg_txt = f"\nالوضع: {reg_state}"
+
+    return (
+        f"اختر الحسابات لـ **{label}**:\n"
+        f"الهدف: `{sess['target']}`{ref_txt}\n"
+        f"التنفيذ: {count_txt}{reg_txt}"
+    )
+
+def _build_picker_keyboard(session_id: str, accounts: list, sess: dict):
+    selected = sess["selected"]
+    custom_count = sess.get("custom_count")
+    kb = types.InlineKeyboardMarkup()
+    for idx, acc in enumerate(accounts):
+        name = acc.get("name", f"acc{idx+1}")
+        mark = "☑️" if idx in selected else "⬜"
+        kb.row(
+            types.InlineKeyboardButton(f"{mark} {name}", callback_data=f"pick:tog:{session_id}:{idx}")
+        )
+    kb.row(
+        types.InlineKeyboardButton("✅ تحديد الكل", callback_data=f"pick:all:{session_id}"),
+        types.InlineKeyboardButton("⬜ إلغاء الكل", callback_data=f"pick:none:{session_id}"),
+    )
+    count_btn_label = f"🔢 تخصيص عدد ({custom_count})" if custom_count is not None else "🔢 تخصيص عدد"
+    if sess["mode"] == "bot":
+        reg_btn_label = "🔐 إنشاء حساب: مفعل" if sess.get("register_account") else "🔓 إنشاء حساب: معطل"
+        kb.row(
+            types.InlineKeyboardButton(count_btn_label, callback_data=f"pick:count:{session_id}"),
+            types.InlineKeyboardButton(reg_btn_label, callback_data=f"pick:reg:{session_id}"),
+        )
+    else:
+        kb.row(
+            types.InlineKeyboardButton(count_btn_label, callback_data=f"pick:count:{session_id}"),
+        )
+    if custom_count is not None:
+        pool_size = len(selected) if selected else len(accounts)
+        run_count = min(custom_count, pool_size)
+    else:
+        run_count = len(selected)
+    kb.row(
+        types.InlineKeyboardButton(f"▶️ بدء ({run_count}/{len(accounts)})", callback_data=f"pick:run:{session_id}"),
+        types.InlineKeyboardButton("❌ إلغاء", callback_data=f"pick:cancel:{session_id}"),
+    )
+    return kb
+
+def _open_account_picker(chat_id: int, user_id: int, mode: str, target: str, start_param: str = ""):
+    accounts = load_accounts()
+    if not accounts:
+        bot.send_message(chat_id, "ما في حسابات مربوطة بعد.", reply_markup=main_menu())
+        return
+
+    session_id = f"{user_id}_{threading.get_ident()}_{random.randint(100, 999)}"
+    selected = set(range(len(accounts)))
+    sess = {
+        "user_id": user_id,
+        "chat_id": chat_id,
+        "mode": mode,
+        "target": target,
+        "start_param": start_param,
+        "selected": selected,
+        "custom_count": None,
+        "register_account": False,
+        "message_id": None,
+    }
+    with PICKER_LOCK:
+        PICKER_SESSIONS[session_id] = sess
+
+    msg = bot.send_message(
+        chat_id,
+        _picker_text(sess, accounts),
+        parse_mode="Markdown",
+        reply_markup=_build_picker_keyboard(session_id, accounts, sess),
+    )
+    with PICKER_LOCK:
+        if session_id in PICKER_SESSIONS:
+            PICKER_SESSIONS[session_id]["message_id"] = msg.message_id
+
+def _send_list_accounts(chat_id, reply_to_msg=None, message_id=None):
+    accounts = load_accounts()
+    if not accounts:
+        text = "ما في حسابات مربوطة."
+        kb = main_menu()
+    else:
+        text = f"الحسابات ({len(accounts)}):"
+        kb = _build_accounts_manage_keyboard(accounts)
+
+    if message_id is not None:
+        try:
+            bot.edit_message_text(text, chat_id=chat_id, message_id=message_id, reply_markup=kb)
+            return
+        except Exception:
+            pass
+
+    if reply_to_msg:
+        bot.reply_to(reply_to_msg, text, reply_markup=kb)
+    else:
+        bot.send_message(chat_id, text, reply_markup=kb)
+
+def _start_add_account_wizard(chat_id, user_id, reply_to_msg=None):
+    ADD_STATES[user_id] = {"step": "name"}
+    text = "اكتب اسم للحساب (مثلاً `acc1`) أو /cancel للإلغاء:"
+    if reply_to_msg:
+        bot.reply_to(reply_to_msg, text)
+    else:
+        bot.send_message(chat_id, text)
+
+def _ask_join_wizard(chat_id, user_id, reply_to_msg=None):
+    ADD_STATES[user_id] = {"step": "join_target"}
+    text = "أرسل يوزر القناة (`@channel`) أو رابط الدعوة:"
+    if reply_to_msg:
+        bot.reply_to(reply_to_msg, text)
+    else:
+        bot.send_message(chat_id, text)
+
+def _ask_startbot_wizard(chat_id, user_id, reply_to_msg=None):
+    ADD_STATES[user_id] = {"step": "bot_target"}
+    text = "ارسل رابط البوت"
+    if reply_to_msg:
+        bot.reply_to(reply_to_msg, text)
+    else:
+        bot.send_message(chat_id, text)
 
 async def _send_login_code(api_id: int, api_hash: str, phone: str):
     client = TelegramClient(StringSession(), api_id, api_hash)
@@ -227,88 +931,245 @@ async def _join_channel(client: TelegramClient, target: str):
     except UserAlreadyParticipantError:
         return "مشترك مسبقاً"
 
-async def _start_bot(client: TelegramClient, target: str, start_param: str = ""):
-    username = target.replace("https://t.me/", "").replace("http://t.me/", "").lstrip("@")
-    entity = await client.get_entity(username)
-    param = (start_param or "").strip()
+async def _share_phone_contact(client: TelegramClient, entity, fallback_phone: str = ""):
+    me = await client.get_me()
+    phone = (getattr(me, "phone", None) or fallback_phone or "").strip()
+    if not phone:
+        return False, "لم يتم العثور على رقم الهاتف"
+    phone_formatted = phone if phone.startswith("+") else f"+{phone}"
+    contact = InputMediaContact(
+        phone_number=phone_formatted,
+        first_name=(getattr(me, "first_name", None) or "User"),
+        last_name=(getattr(me, "last_name", None) or ""),
+        vcard="",
+    )
+    await client(SendMediaRequest(
+        peer=entity,
+        media=contact,
+        message="",
+        random_id=random.randrange(-2**63, 2**63 - 1),
+    ))
+    return True, "تم مشاركة الرقم"
 
-    if param:
-        await client(StartBotRequest(bot=entity, peer=entity, start_param=param))
-        status = f"شغّل البوت @{entity.username or username} (ref: {param})"
-    else:
-        await client.send_message(entity, "/start")
-        status = f"شغّل البوت @{entity.username or username}"
-
-    await asyncio.sleep(3)
-    messages = await client.get_messages(entity, limit=3)
+async def _try_share_phone_if_requested(client: TelegramClient, entity, fallback_phone: str = ""):
+    messages = await client.get_messages(entity, limit=5)
     for msg in messages:
         if not msg.buttons:
             continue
         for row in msg.buttons:
             for btn in row:
                 raw_btn = getattr(btn, "button", None)
-                if raw_btn is not None and type(raw_btn).__name__ == "KeyboardButtonRequestPhone":
-                    me = await client.get_me()
-                    if me and me.phone:
-                        contact = InputMediaContact(
-                            phone_number=me.phone,
-                            first_name=me.first_name or "User",
-                            last_name=me.last_name or "",
-                            vcard="",
-                        )
-                        await client.send_file(entity, contact)
-                        return f"{status} + 📱 تم مشاركة الرقم"
-                    return f"{status} (لم يتم العثور على رقم الهاتف)"
+                btn_text = (getattr(btn, "text", None) or "").strip()
+                is_phone_type = raw_btn is not None and type(raw_btn).__name__ == "KeyboardButtonRequestPhone"
+                is_phone_text = any(k in btn_text for k in ("تأكيد رقم", "مشاركة الرقم", "رقم الهاتف", "هاتف"))
+                if is_phone_type or is_phone_text:
+                    return await _share_phone_contact(client, entity, fallback_phone=fallback_phone)
+    return False, None
 
-    start_cmd = f"/start {param}" if param else "/start"
-    joined_c, clicked_v = await handle_mandatory_channels_and_verify(
-        client, entity, entity.username or username, start_cmd, max_rounds=4
-    )
-    if joined_c or clicked_v:
-        status += f" + 📢 انضم لـ {joined_c} قناة | ✅ نقر {clicked_v} زر تحقق"
+async def _click_register_button(client: TelegramClient, entity):
+    msgs = await client.get_messages(entity, limit=6)
+    for m in msgs:
+        if not m.buttons:
+            continue
+        for r_i, row in enumerate(m.buttons):
+            for c_i, btn in enumerate(row):
+                b_txt = (getattr(btn, "text", None) or "").strip()
+                b_low = b_txt.lower()
+                if any(k in b_low for k in REGISTER_BTN_KEYWORDS):
+                    raw_btn = getattr(btn, "button", None)
+                    btn_type = type(raw_btn).__name__ if raw_btn is not None else ""
+                    if btn_type == "KeyboardButtonCallback":
+                        await m.click(r_i, c_i)
+                        return True, f"inline:{b_txt}"
+                    try:
+                        await btn.click()
+                        return True, f"btn:{b_txt}"
+                    except Exception:
+                        await client.send_message(entity, b_txt)
+                        return True, f"reply:{b_txt}"
+    return False, None
+
+async def _try_auto_register(client: TelegramClient, entity):
+    clicked, click_info = await _click_register_button(client, entity)
+    if not clicked:
+        return None
+
+    await asyncio.sleep(2.5)
+    msgs_after_click = await client.get_messages(entity, limit=4)
+    text_after = " ".join((getattr(m, "message", "") or "") for m in msgs_after_click).lower()
+
+    if not any(k in text_after for k in USERNAME_PROMPT_KEYWORDS + PASSWORD_PROMPT_KEYWORDS):
+        return None
+
+    username, password = _generate_random_credentials()
+    sent_user = False
+    sent_pass = False
+
+    if any(k in text_after for k in USERNAME_PROMPT_KEYWORDS) and not any(k in text_after for k in PASSWORD_PROMPT_KEYWORDS):
+        await client.send_message(entity, username)
+        sent_user = True
+        await asyncio.sleep(2.5)
+        msgs_after_user = await client.get_messages(entity, limit=3)
+        text_user = " ".join((getattr(m, "message", "") or "") for m in msgs_after_user).lower()
+        if any(k in text_user for k in PASSWORD_PROMPT_KEYWORDS):
+            await client.send_message(entity, password)
+            sent_pass = True
+    elif any(k in text_after for k in PASSWORD_PROMPT_KEYWORDS):
+        await client.send_message(entity, password)
+        sent_pass = True
+
+    if sent_user or sent_pass:
+        return f"{click_info} -> {username} / {password}"
+    return None
+
+async def _start_bot(client: TelegramClient, target: str, start_param: str = "", fallback_phone: str = "", register_account: bool = False):
+    username, param = _parse_bot_target(target, start_param)
+    entity = await client.get_entity(username)
+    main_bot_user = entity.username or username
+
+    if param:
+        await client(StartBotRequest(bot=entity, peer=entity, start_param=param))
+        status = f"شغّل البوت @{main_bot_user} (ref: {param})"
+    else:
+        await client.send_message(entity, "/start")
+        status = f"شغّل البوت @{main_bot_user}"
+
+    shared_phone_done = False
+
+    for step_round in range(3):
+        await asyncio.sleep(2.5 if step_round == 0 else 2.0)
+
+        bots_started, clicked_ret = await _handle_mandatory_bots_and_return(client, entity, main_bot_user)
+        if bots_started or clicked_ret:
+            status += f" + 🤖 شغل {bots_started} بوت إجباري | ↩️ عودة:{'نعم' if clicked_ret else 'لا'}"
+
+        webapp_res = await _handle_webapp_verification(client, entity)
+        if webapp_res:
+            status += f" + 🌐 {webapp_res}"
+
+        challenge_res = await _handle_math_or_image_challenge(client, entity)
+        if challenge_res:
+            status += f" + 🧠 {challenge_res}"
+
+        joined_c, clicked_v = await handle_mandatory_channels_and_verify(
+            client, entity, main_bot_user, "/start", max_rounds=3
+        )
+        if joined_c or clicked_v:
+            status += f" + 📢 انضم لـ {joined_c} قناة | ✅ نقر {clicked_v} زر تحقق"
+
+        phone_ok, phone_reason = await _try_share_phone_if_requested(client, entity, fallback_phone=fallback_phone)
+        if phone_ok and not shared_phone_done:
+            shared_phone_done = True
+            status += f" + 📱 {phone_reason}"
+        elif phone_reason and not shared_phone_done and phone_reason != "لم يتم العثور على رقم الهاتف":
+            status += f" ({phone_reason})"
+
+        if joined_c or clicked_v or phone_ok or webapp_res or bots_started or clicked_ret or challenge_res:
+            await asyncio.sleep(1.5)
+            await client.send_message(entity, "/start")
+            await asyncio.sleep(2.0)
+        else:
+            break
+
+    if register_account:
+        reg_res = await _try_auto_register(client, entity)
+        if reg_res:
+            status += f" + 🔐 {reg_res}"
+        else:
+            status += " + 🔐 لم يضغط/يطلب تسجيل"
+
     return status
 
-async def _execute_all(mode: str, target: str, start_param: str = "", on_progress=None):
-    accounts = load_accounts()
+async def _execute_selected(mode: str, target: str, accounts: list, start_param: str = "", register_account: bool = False, on_progress=None, cancel_event: threading.Event = None):
     total = len(accounts)
     if total == 0:
-        return ["ما في حسابات مربوطة بعد."]
+        return ["ما في حسابات محددة."], False
 
     logs = []
+    cancelled = False
     for idx, acc in enumerate(accounts, start=1):
+        if cancel_event and cancel_event.is_set():
+            cancelled = True
+            logs.append("🛑 تم إيقاف العملية بواسطة زر الإلغاء.")
+            break
+
         client = TelegramClient(
             StringSession(acc["session"]),
             int(acc["api_id"]),
             acc["api_hash"],
         )
         try:
-            await client.connect()
+            await asyncio.wait_for(client.connect(), timeout=20)
             if mode == "channel":
-                res = await _join_channel(client, target)
+                res = await asyncio.wait_for(_join_channel(client, target), timeout=45)
             else:
-                res = await _start_bot(client, target, start_param=start_param)
+                res = await asyncio.wait_for(
+                    _start_bot(
+                        client,
+                        target,
+                        start_param=start_param,
+                        fallback_phone=str(acc.get("phone", "")),
+                        register_account=register_account,
+                    ),
+                    timeout=110,
+                )
             line = f"✅ [{acc['name']}] {res}"
         except FloodWaitError as e:
             line = f"⏳ [{acc['name']}] FloodWait {e.seconds}s"
+        except asyncio.TimeoutError:
+            line = f"⏱ [{acc['name']}] انتهت المهلة"
         except Exception as e:
             line = f"❌ [{acc['name']}] {e}"
         finally:
-            await client.disconnect()
+            try:
+                await asyncio.wait_for(client.disconnect(), timeout=10)
+            except Exception:
+                pass
 
         logs.append(line)
         if on_progress:
             on_progress(idx, total, line)
 
         if idx < total:
-            await asyncio.sleep(random.uniform(6, 14))
-    return logs
+            for _ in range(random.randint(6, 14)):
+                if cancel_event and cancel_event.is_set():
+                    cancelled = True
+                    break
+                await asyncio.sleep(1)
+            if cancelled:
+                logs.append("🛑 تم إيقاف العملية بواسطة زر الإلغاء.")
+                break
+    return logs, cancelled
 
-def _run_with_counter(chat_id: int, mode: str, target: str, start_param: str = "", reply_markup=None):
-    accounts = load_accounts()
+def _run_with_counter(chat_id: int, mode: str, target: str, start_param: str = "", selected_names=None, random_count=None, register_account=False, reply_markup=None):
+    all_accounts = load_accounts()
+    if not all_accounts:
+        bot.send_message(chat_id, "ما في حسابات مربوطة بعد.", reply_markup=reply_markup or main_menu())
+        return
+
+    if selected_names is not None:
+        name_set = set(selected_names)
+        pool = [a for a in all_accounts if a.get("name") in name_set]
+    else:
+        pool = list(all_accounts)
+
+    if random_count is not None:
+        if not pool:
+            pool = list(all_accounts)
+        k = min(max(1, int(random_count)), len(pool))
+        accounts = random.sample(pool, k)
+    else:
+        accounts = pool
+
     total = len(accounts)
     if total == 0:
-        bot.send_message(chat_id, "ما في حسابات مربوطة بعد.", reply_markup=reply_markup)
+        bot.send_message(chat_id, "ما اخترت أي حساب للتنفيذ.", reply_markup=reply_markup or main_menu())
         return
+
+    cancel_event = threading.Event()
+    with CANCEL_LOCK:
+        ACTIVE_CANCEL_EVENTS[chat_id] = cancel_event
+        WEB_STATUS_LOGS[chat_id] = f"⏳ جاري التنفيذ... 0/{total}"
 
     action_label = "الانضمام" if mode == "channel" else "تشغيل البوت"
     status_msg = bot.send_message(chat_id, f"⏳ جاري {action_label}... 0/{total}")
@@ -316,6 +1177,8 @@ def _run_with_counter(chat_id: int, mode: str, target: str, start_param: str = "
 
     def on_progress(done, count, last_line):
         nonlocal last_edit_done
+        with CANCEL_LOCK:
+            WEB_STATUS_LOGS[chat_id] = f"⏳ {done}/{count} — {last_line}"
         if done == count or (done - last_edit_done) >= 2:
             last_edit_done = done
             try:
@@ -327,57 +1190,333 @@ def _run_with_counter(chat_id: int, mode: str, target: str, start_param: str = "
             except Exception:
                 pass
 
-    logs = run_async(_execute_all(mode, target, start_param=start_param, on_progress=on_progress))
-    final_text = f"✅ اكتمل ({total}/{total}):\n" + "\n".join(logs)
+    cancelled = False
     try:
-        bot.edit_message_text(final_text[:4000], chat_id=chat_id, message_id=status_msg.message_id)
-    except Exception:
-        bot.send_message(chat_id, final_text[:4000], reply_markup=reply_markup)
+        logs, cancelled = run_async(
+            _execute_selected(
+                mode,
+                target,
+                accounts,
+                start_param=start_param,
+                register_account=register_account,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+            ),
+            timeout=max(180, total * 140),
+        )
+    except Exception as e:
+        logs = [f"❌ انتهت المهلة أو حدث خطأ: {e}"]
+    finally:
+        with CANCEL_LOCK:
+            if ACTIVE_CANCEL_EVENTS.get(chat_id) is cancel_event:
+                ACTIVE_CANCEL_EVENTS.pop(chat_id, None)
 
-@bot.message_handler(commands=["start", "cancel"])
-def cmd_start_cancel(message):
+    header = "🛑 تم إيقاف العملية" if cancelled else f"✅ اكتمل ({total}/{total})"
+    final_text = f"{header}:\n" + "\n".join(logs)
+    with CANCEL_LOCK:
+        WEB_STATUS_LOGS[chat_id] = final_text[:4000]
+    try:
+        bot.edit_message_text(
+            final_text[:4000],
+            chat_id=chat_id,
+            message_id=status_msg.message_id,
+            reply_markup=reply_markup or main_menu(),
+        )
+    except Exception:
+        bot.send_message(chat_id, final_text[:4000], reply_markup=reply_markup or main_menu())
+
+@bot.callback_query_handler(func=lambda call: True)
+def handle_menu_callbacks(call):
+    if not call.from_user or not is_admin_user(call.from_user.id):
+        bot.answer_callback_query(call.id, "غير مصرح.", show_alert=True)
+        return
+
+    data = call.data or ""
+    chat_id = call.message.chat.id
+    uid = call.from_user.id
+
+    if data.startswith("ui:"):
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        cfg = load_ui_config()
+
+        if action == "color" and len(parts) > 2 and parts[2] in COLOR_LABELS:
+            cfg["color"] = parts[2]
+            save_ui_config(cfg)
+            bot.answer_callback_query(call.id, f"اللون: {COLOR_LABELS[parts[2]]}")
+        elif action == "size" and len(parts) > 2:
+            try:
+                sz = int(parts[2])
+            except ValueError:
+                sz = 2
+            if sz in (1, 2, 3):
+                cfg["per_row"] = sz
+                save_ui_config(cfg)
+                bot.answer_callback_query(call.id, f"التخطيط: {sz} عمود")
+        elif action == "reset":
+            cfg = {
+                "per_row": DEFAULT_UI_CONFIG["per_row"],
+                "color": DEFAULT_UI_CONFIG["color"],
+                "icons": dict(DEFAULT_UI_CONFIG["icons"]),
+            }
+            save_ui_config(cfg)
+            bot.answer_callback_query(call.id, "تمت الاستعادة للافتراضي")
+        elif action == "icons":
+            ADD_STATES[uid] = {"step": "ui_icons", "settings_msg_id": call.message.message_id}
+            bot.answer_callback_query(call.id)
+            bot.send_message(
+                chat_id,
+                "أرسل 4 أيقونات مفصولة بمسافة لـ (إضافة، الحسابات، قناة، بوت)\nمثال: `➕ 📋 📢 🤖`",
+            )
+            return
+
+        try:
+            bot.edit_message_text(
+                _ui_settings_text(cfg),
+                chat_id=chat_id,
+                message_id=call.message.message_id,
+                parse_mode="Markdown",
+                reply_markup=_build_ui_settings_keyboard(cfg),
+            )
+        except Exception:
+            pass
+        return
+
+    if data.startswith("acc:"):
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        try:
+            idx = int(parts[2]) if len(parts) > 2 else -1
+        except ValueError:
+            idx = -1
+
+        if action == "noop":
+            bot.answer_callback_query(call.id)
+            return
+
+        accounts = load_accounts()
+        if not (0 <= idx < len(accounts)):
+            bot.answer_callback_query(call.id, "الحساب غير موجود.", show_alert=True)
+            return
+
+        if action == "del":
+            removed = accounts.pop(idx)
+            save_accounts(accounts)
+            bot.answer_callback_query(call.id, f"تم حذف {removed.get('name')}")
+            _send_list_accounts(chat_id, message_id=call.message.message_id)
+            return
+
+        if action == "rename":
+            old_name = accounts[idx].get("name", f"acc{idx+1}")
+            ADD_STATES[uid] = {
+                "step": "rename_account",
+                "acc_index": idx,
+                "old_name": old_name,
+                "list_msg_id": call.message.message_id,
+            }
+            bot.answer_callback_query(call.id)
+            bot.send_message(chat_id, f"أرسل الاسم الجديد للحساب `{old_name}`:")
+            return
+
+    if data.startswith("pick:"):
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        session_id = parts[2] if len(parts) > 2 else ""
+
+        with PICKER_LOCK:
+            sess = PICKER_SESSIONS.get(session_id)
+            if not sess or sess["user_id"] != uid:
+                bot.answer_callback_query(call.id, "انتهت الجلسة.", show_alert=True)
+                return
+
+            accounts = load_accounts()
+            selected = sess["selected"]
+
+            if action == "tog" and len(parts) > 3:
+                try:
+                    idx = int(parts[3])
+                except ValueError:
+                    idx = -1
+                if 0 <= idx < len(accounts):
+                    if idx in selected:
+                        selected.remove(idx)
+                    else:
+                        selected.add(idx)
+                bot.answer_callback_query(call.id)
+                try:
+                    bot.edit_message_text(
+                        _picker_text(sess, accounts),
+                        chat_id=chat_id,
+                        message_id=call.message.message_id,
+                        parse_mode="Markdown",
+                        reply_markup=_build_picker_keyboard(session_id, accounts, sess),
+                    )
+                except Exception:
+                    pass
+                return
+
+            if action == "all":
+                sess["selected"] = set(range(len(accounts)))
+                bot.answer_callback_query(call.id, "تم تحديد الكل")
+                try:
+                    bot.edit_message_text(
+                        _picker_text(sess, accounts),
+                        chat_id=chat_id,
+                        message_id=call.message.message_id,
+                        parse_mode="Markdown",
+                        reply_markup=_build_picker_keyboard(session_id, accounts, sess),
+                    )
+                except Exception:
+                    pass
+                return
+
+            if action == "none":
+                sess["selected"] = set()
+                bot.answer_callback_query(call.id, "تم إلغاء التحديد")
+                try:
+                    bot.edit_message_text(
+                        _picker_text(sess, accounts),
+                        chat_id=chat_id,
+                        message_id=call.message.message_id,
+                        parse_mode="Markdown",
+                        reply_markup=_build_picker_keyboard(session_id, accounts, sess),
+                    )
+                except Exception:
+                    pass
+                return
+
+            if action == "reg":
+                sess["register_account"] = not bool(sess.get("register_account"))
+                state_msg = "إنشاء حساب: مفعل" if sess["register_account"] else "إنشاء حساب: معطل"
+                bot.answer_callback_query(call.id, state_msg)
+                try:
+                    bot.edit_message_text(
+                        _picker_text(sess, accounts),
+                        chat_id=chat_id,
+                        message_id=call.message.message_id,
+                        parse_mode="Markdown",
+                        reply_markup=_build_picker_keyboard(session_id, accounts, sess),
+                    )
+                except Exception:
+                    pass
+                return
+
+            if action == "count":
+                ADD_STATES[uid] = {"step": "picker_count", "session_id": session_id}
+                bot.answer_callback_query(call.id)
+                bot.send_message(
+                    chat_id,
+                    f"أرسل العدد المطلوب (1 - {len(accounts)}) ليتم الاختيار عشوائياً، أو `الكل` لإلغاء التخصيص:",
+                )
+                return
+
+            if action == "cancel":
+                PICKER_SESSIONS.pop(session_id, None)
+                ADD_STATES.pop(uid, None)
+                _request_cancel_chat(chat_id)
+                bot.answer_callback_query(call.id, "تم الإلغاء")
+                try:
+                    bot.edit_message_text("تم إلغاء الاختيار.", chat_id=chat_id, message_id=call.message.message_id, reply_markup=main_menu())
+                except Exception:
+                    bot.send_message(chat_id, "تم إلغاء الاختيار.", reply_markup=main_menu())
+                return
+
+            if action == "run":
+                custom_count = sess.get("custom_count")
+                if custom_count is None and not selected:
+                    bot.answer_callback_query(call.id, "اختر حساباً واحداً أو خصص عدداً.", show_alert=True)
+                    return
+                chosen_names = [accounts[i].get("name") for i in sorted(selected) if i < len(accounts)]
+                mode = sess["mode"]
+                target = sess["target"]
+                start_param = sess["start_param"]
+                register_account = bool(sess.get("register_account"))
+                PICKER_SESSIONS.pop(session_id, None)
+                ADD_STATES.pop(uid, None)
+                bot.answer_callback_query(call.id, "بدأ التنفيذ...")
+                try:
+                    bot.edit_message_text(
+                        "▶️ جاري التنفيذ...",
+                        chat_id=chat_id,
+                        message_id=call.message.message_id,
+                    )
+                except Exception:
+                    pass
+                threading.Thread(
+                    target=_run_with_counter,
+                    args=(chat_id, mode, target, start_param, chosen_names, custom_count, register_account, main_menu()),
+                    daemon=True,
+                ).start()
+                return
+
+    bot.answer_callback_query(call.id)
+
+    if data == "menu:add_account":
+        _start_add_account_wizard(chat_id, uid)
+    elif data == "menu:list_accounts":
+        _send_list_accounts(chat_id)
+    elif data == "menu:join_channel":
+        _ask_join_wizard(chat_id, uid)
+    elif data == "menu:start_bot":
+        _ask_startbot_wizard(chat_id, uid)
+    elif data == "menu:ui_settings":
+        cfg = load_ui_config()
+        bot.send_message(
+            chat_id,
+            _ui_settings_text(cfg),
+            parse_mode="Markdown",
+            reply_markup=_build_ui_settings_keyboard(cfg),
+        )
+    elif data == "menu:home":
+        cfg = load_ui_config()
+        color_lbl = COLOR_LABELS.get(cfg.get("color", "blue"), "🔵 أزرق")
+        try:
+            bot.edit_message_text(f"القائمة الرئيسية ({color_lbl}):", chat_id=chat_id, message_id=call.message.message_id, reply_markup=main_menu())
+        except Exception:
+            bot.send_message(chat_id, f"القائمة الرئيسية ({color_lbl}):", reply_markup=main_menu())
+    elif data == "menu:cancel":
+        ADD_STATES.pop(uid, None)
+        with PICKER_LOCK:
+            for sid in [k for k, v in PICKER_SESSIONS.items() if v.get("user_id") == uid]:
+                PICKER_SESSIONS.pop(sid, None)
+        stopped = _request_cancel_chat(chat_id)
+        msg_txt = "🛑 تم إلغاء العملية الجارية." if stopped else "تم الإلغاء."
+        bot.send_message(chat_id, msg_txt, reply_markup=main_menu())
+
+@bot.message_handler(commands=["cancel"])
+def cmd_cancel(message):
+    if not is_admin(message):
+        return
+    uid = message.from_user.id
+    ADD_STATES.pop(uid, None)
+    with PICKER_LOCK:
+        for sid in [k for k, v in PICKER_SESSIONS.items() if v.get("user_id") == uid]:
+            PICKER_SESSIONS.pop(sid, None)
+    stopped = _request_cancel_chat(message.chat.id)
+    msg_txt = "🛑 تم إلغاء العملية الجارية." if stopped else "تم الإلغاء."
+    bot.reply_to(message, msg_txt, reply_markup=main_menu())
+
+@bot.message_handler(commands=["start"])
+def cmd_start(message):
     if not is_admin(message):
         return
     ADD_STATES.pop(message.from_user.id, None)
-    bot.reply_to(
-        message,
-        "أهلاً! اختر من الأزرار أو استخدم الأوامر:\n"
-        "/addaccount - إضافة حساب خطوة بخطوة\n"
-        "/list - عرض الحسابات\n"
-        "/del الاسم - حذف حساب\n"
-        "/join @channel\n"
-        "/startbot @bot [ref_code]",
-        reply_markup=main_menu(),
-    )
+    setup_blue_menu_button()
+    cfg = load_ui_config()
+    color_lbl = COLOR_LABELS.get(cfg.get("color", "blue"), "🔵 أزرق")
+    bot.reply_to(message, f"القائمة الرئيسية ({color_lbl}):", reply_markup=main_menu())
 
-@bot.message_handler(func=lambda m: is_admin(m) and m.text == "➕ إضافة حساب")
 @bot.message_handler(commands=["addaccount"])
 def start_add_account(message):
-    uid = message.from_user.id
-    ADD_STATES[uid] = {"step": "name"}
-    bot.reply_to(message, "اكتب اسم للحساب (مثلاً `acc1`) أو /cancel للإلغاء:")
+    if not is_admin(message):
+        return
+    _start_add_account_wizard(message.chat.id, message.from_user.id, reply_to_msg=message)
 
-@bot.message_handler(func=lambda m: is_admin(m) and m.text == "📋 الحسابات")
 @bot.message_handler(commands=["list"])
 def cmd_list(message):
-    accounts = load_accounts()
-    if not accounts:
-        bot.reply_to(message, "ما في حسابات مربوطة.", reply_markup=main_menu())
+    if not is_admin(message):
         return
-    text = "\n".join(f"• {a['name']}" for a in accounts)
-    bot.reply_to(message, f"الحسابات ({len(accounts)}):\n{text}", reply_markup=main_menu())
-
-@bot.message_handler(func=lambda m: is_admin(m) and m.text == "📢 اشتراك بقناة")
-def ask_join(message):
-    uid = message.from_user.id
-    ADD_STATES[uid] = {"step": "join_target"}
-    bot.reply_to(message, "أرسل يوزر القناة (`@channel`) أو رابط الدعوة:")
-
-@bot.message_handler(func=lambda m: is_admin(m) and m.text == "🤖 تشغيل بوت")
-def ask_startbot(message):
-    uid = message.from_user.id
-    ADD_STATES[uid] = {"step": "bot_target"}
-    bot.reply_to(message, "أرسل يوزر البوت وكود الإحالة إن وجد (مثلاً `@bot ref123`):")
+    _send_list_accounts(message.chat.id, reply_to_msg=message)
 
 @bot.message_handler(commands=["del"])
 def cmd_del(message):
@@ -400,11 +1539,20 @@ def cmd_del(message):
 def cmd_join(message):
     if not is_admin(message):
         return
-    parts = message.text.split(maxsplit=1)
+    parts = message.text.split()
     if len(parts) < 2:
-        bot.reply_to(message, "الصيغة: /join @channel")
+        bot.reply_to(message, "الصيغة: /join @channel [acc1,acc2]")
         return
-    _run_with_counter(message.chat.id, "channel", parts[1].strip())
+    target = parts[1].strip()
+    if len(parts) >= 3:
+        names = [x.strip() for x in parts[2].split(",") if x.strip()]
+        threading.Thread(
+            target=_run_with_counter,
+            args=(message.chat.id, "channel", target, "", names, None, False, main_menu()),
+            daemon=True,
+        ).start()
+        return
+    _open_account_picker(message.chat.id, message.from_user.id, "channel", target)
 
 @bot.message_handler(commands=["startbot"])
 def cmd_startbot(message):
@@ -412,11 +1560,12 @@ def cmd_startbot(message):
         return
     parts = message.text.split()
     if len(parts) < 2:
-        bot.reply_to(message, "الصيغة: /startbot @bot [ref_code]")
+        bot.reply_to(message, "الصيغة: /startbot رابط_أو_معرف [ref_code]")
         return
-    target = parts[1].strip()
-    ref = parts[2].strip() if len(parts) > 2 else ""
-    _run_with_counter(message.chat.id, "bot", target, start_param=ref)
+    raw_target = parts[1].strip()
+    extra_ref = parts[2].strip() if len(parts) > 2 else ""
+    target, ref = _parse_bot_target(raw_target, extra_ref)
+    _open_account_picker(message.chat.id, message.from_user.id, "bot", target, start_param=ref)
 
 @bot.message_handler(func=lambda m: is_admin(m) and m.from_user.id in ADD_STATES)
 def handle_wizard(message):
@@ -425,17 +1574,100 @@ def handle_wizard(message):
     step = state["step"]
     text = (message.text or "").strip()
 
+    if step == "ui_icons":
+        settings_msg_id = state.get("settings_msg_id")
+        ADD_STATES.pop(uid, None)
+        parts = text.split()
+        if len(parts) < 4:
+            bot.reply_to(message, "أرسل 4 أيقونات مفصولة بمسافة (مثال: `➕ 📋 📢 🤖`).", reply_markup=main_menu())
+            return
+        cfg = load_ui_config()
+        cfg["icons"]["add_account"] = parts[0]
+        cfg["icons"]["list_accounts"] = parts[1]
+        cfg["icons"]["join_channel"] = parts[2]
+        cfg["icons"]["start_bot"] = parts[3]
+        save_ui_config(cfg)
+        bot.reply_to(message, "✅ تم تحديث الأيقونات.", reply_markup=main_menu())
+        if settings_msg_id is not None:
+            try:
+                bot.edit_message_text(
+                    _ui_settings_text(cfg),
+                    chat_id=message.chat.id,
+                    message_id=settings_msg_id,
+                    parse_mode="Markdown",
+                    reply_markup=_build_ui_settings_keyboard(cfg),
+                )
+            except Exception:
+                pass
+        return
+
+    if step == "rename_account":
+        idx = state.get("acc_index", -1)
+        old_name = state.get("old_name", "")
+        list_msg_id = state.get("list_msg_id")
+        ADD_STATES.pop(uid, None)
+        if not text:
+            bot.reply_to(message, "الاسم لا يمكن أن يكون فارغاً.", reply_markup=main_menu())
+            return
+        accounts = load_accounts()
+        if not (0 <= idx < len(accounts)):
+            bot.reply_to(message, "الحساب غير موجود.", reply_markup=main_menu())
+            return
+        accounts[idx]["name"] = text
+        save_accounts(accounts)
+        bot.reply_to(message, f"✅ تم تغيير اسم `{old_name}` إلى `{text}`.", reply_markup=main_menu())
+        if list_msg_id is not None:
+            _send_list_accounts(message.chat.id, message_id=list_msg_id)
+        return
+
+    if step == "picker_count":
+        session_id = state.get("session_id")
+        ADD_STATES.pop(uid, None)
+        cleaned = text.lower()
+        with PICKER_LOCK:
+            sess = PICKER_SESSIONS.get(session_id)
+            if not sess or sess["user_id"] != uid:
+                bot.reply_to(message, "انتهت جلسة الاختيار.", reply_markup=main_menu())
+                return
+            accounts = load_accounts()
+            if cleaned in ("الكل", "all", "*"):
+                sess["custom_count"] = None
+                bot.reply_to(message, "تم إلغاء تخصيص العدد (الاعتماد على التحديد اليدوي).")
+            else:
+                try:
+                    num = int(cleaned)
+                except ValueError:
+                    bot.reply_to(message, "أرسل رقماً صحيحاً أكبر من 0 أو `الكل`.")
+                    return
+                if num <= 0:
+                    bot.reply_to(message, "العدد لازم يكون أكبر من 0.")
+                    return
+                sess["custom_count"] = num
+                bot.reply_to(message, f"تم تخصيص العدد: {num} (اختيار عشوائي).")
+            try:
+                bot.edit_message_text(
+                    _picker_text(sess, accounts),
+                    chat_id=sess["chat_id"],
+                    message_id=sess["message_id"],
+                    parse_mode="Markdown",
+                    reply_markup=_build_picker_keyboard(session_id, accounts, sess),
+                )
+            except Exception:
+                pass
+        return
+
     if step == "join_target":
         ADD_STATES.pop(uid, None)
-        _run_with_counter(message.chat.id, "channel", text, reply_markup=main_menu())
+        _open_account_picker(message.chat.id, uid, "channel", text)
         return
 
     if step == "bot_target":
         ADD_STATES.pop(uid, None)
         parts = text.split()
-        target = parts[0]
-        ref = parts[1] if len(parts) > 1 else ""
-        _run_with_counter(message.chat.id, "bot", target, start_param=ref, reply_markup=main_menu())
+        raw_target = parts[0] if parts else ""
+        extra_ref = parts[1] if len(parts) > 1 else ""
+        target, ref = _parse_bot_target(raw_target, extra_ref)
+        _open_account_picker(message.chat.id, uid, "bot", target, start_param=ref)
         return
 
     if step == "name":
@@ -458,7 +1690,8 @@ def handle_wizard(message):
         state["phone"] = text
         try:
             client, phone_code_hash = run_async(
-                _send_login_code(state["api_id"], state["api_hash"], state["phone"])
+                _send_login_code(state["api_id"], state["api_hash"], state["phone"]),
+                timeout=30,
             )
             state["client"] = client
             state["phone_code_hash"] = phone_code_hash
@@ -471,9 +1704,10 @@ def handle_wizard(message):
         client = state["client"]
         try:
             session_str = run_async(
-                _sign_in_code(client, state["phone"], text, state["phone_code_hash"])
+                _sign_in_code(client, state["phone"], text, state["phone_code_hash"]),
+                timeout=30,
             )
-            run_async(_disconnect_client(client))
+            run_async(_disconnect_client(client), timeout=15)
             _save_new_account(state, session_str)
             ADD_STATES.pop(uid, None)
             bot.reply_to(message, f"✅ تم ربط الحساب `{state['name']}` بنجاح!", reply_markup=main_menu())
@@ -481,19 +1715,25 @@ def handle_wizard(message):
             state["step"] = "password"
             bot.reply_to(message, "الحساب محمي بكلمة سر (2FA). أرسل كلمة السر:")
         except Exception as e:
-            run_async(_disconnect_client(client))
+            try:
+                run_async(_disconnect_client(client), timeout=10)
+            except Exception:
+                pass
             ADD_STATES.pop(uid, None)
             bot.reply_to(message, f"❌ خطأ في الكود: {e}", reply_markup=main_menu())
     elif step == "password":
         client = state["client"]
         try:
-            session_str = run_async(_sign_in_password(client, text))
-            run_async(_disconnect_client(client))
+            session_str = run_async(_sign_in_password(client, text), timeout=30)
+            run_async(_disconnect_client(client), timeout=15)
             _save_new_account(state, session_str)
             ADD_STATES.pop(uid, None)
             bot.reply_to(message, f"✅ تم ربط الحساب `{state['name']}` بنجاح!", reply_markup=main_menu())
         except Exception as e:
-            run_async(_disconnect_client(client))
+            try:
+                run_async(_disconnect_client(client), timeout=10)
+            except Exception:
+                pass
             ADD_STATES.pop(uid, None)
             bot.reply_to(message, f"❌ خطأ في كلمة السر: {e}", reply_markup=main_menu())
 
@@ -503,9 +1743,91 @@ def _save_new_account(state: dict, session_str: str):
         "name": state["name"],
         "api_id": state["api_id"],
         "api_hash": state["api_hash"],
+        "phone": state.get("phone", ""),
         "session": session_str,
     })
     save_accounts(accounts)
 
-print("Controller bot with interactive login is running...")
-bot.infinity_polling(skip_pending=True)
+# ================= Flask WebApp Server =================
+app = Flask(__name__)
+
+def verify_telegram_init_data(init_data: str, max_age_sec: int = 86400):
+    if not init_data:
+        return None
+    pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+    received_hash = pairs.pop("hash", None)
+    if not received_hash:
+        return None
+
+    auth_date = int(pairs.get("auth_date", "0") or "0")
+    if auth_date and (time.time() - auth_date) > max_age_sec:
+        return None
+
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+    secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode("utf-8"), hashlib.sha256).digest()
+    computed_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    if not hmac.compare_digest(computed_hash, received_hash):
+        return None
+
+    user_raw = pairs.get("user")
+    if not user_raw:
+        return None
+    try:
+        return json.loads(user_raw)
+    except Exception:
+        return None
+
+def require_admin_web():
+    init_data = request.headers.get("X-Telegram-Init-Data", "")
+    user = verify_telegram_init_data(init_data)
+    if not user or int(user.get("id", 0)) != ADMIN_ID:
+        return None
+    return user
+
+@app.route("/")
+def web_index():
+    return render_template("panel.html")
+
+@app.route("/api/accounts")
+def web_accounts():
+    if not require_admin_web():
+        return jsonify({"ok": False, "error": "غير مصرح"}), 403
+    accs = load_accounts()
+    safe_accs = [{"name": a.get("name"), "phone": a.get("phone", "")} for a in accs]
+    return jsonify({"ok": True, "admin_id": ADMIN_ID, "accounts": safe_accs})
+
+@app.route("/api/run", methods=["POST"])
+def web_run():
+    if not require_admin_web():
+        return jsonify({"ok": False, "error": "غير مصرح"}), 403
+    data = request.get_json(force=True, silent=True) or {}
+    mode = data.get("mode", "bot")
+    target = (data.get("target") or "").strip()
+    random_count = data.get("random_count")
+    if not target:
+        return jsonify({"ok": False, "error": "الهدف مطلوب"}), 400
+
+    threading.Thread(
+        target=_run_with_counter,
+        args=(ADMIN_ID, mode, target, "", None, random_count, False, main_menu()),
+        daemon=True,
+    ).start()
+    return jsonify({"ok": True, "message": f"بدأت مهمة ({mode}) على {target}"})
+
+@app.route("/api/cancel", methods=["POST"])
+def web_cancel():
+    if not require_admin_web():
+        return jsonify({"ok": False, "error": "غير مصرح"}), 403
+    stopped = _request_cancel_chat(ADMIN_ID)
+    return jsonify({"ok": True, "message": "تم إرسال إشارة الإيقاف" if stopped else "لا توجد عملية نشطة"})
+
+def _start_bot_polling():
+    setup_blue_menu_button()
+    print("Controller bot with interactive login is running...")
+    bot.infinity_polling(skip_pending=True)
+
+threading.Thread(target=_start_bot_polling, daemon=True).start()
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "5000")))
